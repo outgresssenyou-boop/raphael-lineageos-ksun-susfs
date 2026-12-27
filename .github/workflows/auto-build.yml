@@ -1,9 +1,6 @@
 name: Auto Build LineageOS 24.0 Kernel (raphael)
 
 on:
-  schedule:
-    # 毎日 06:00 UTC (15:00 JST) に公式 LineageOS 24.0 の新ビルドを確認
-    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       build_date:

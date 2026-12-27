@@ -1,0 +1,363 @@
+name: Auto Build LineageOS 24.0 Kernel (raphael)
+
+on:
+  schedule:
+    # 毎日 06:00 UTC (15:00 JST) に公式 LineageOS 24.0 の新ビルドを確認
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      build_date:
+        description: '対象の公式ビルド日付 (例: 20261220。空欄で最新の公式 24.0 ビルド)'
+        required: false
+        default: ''
+      force_rebuild:
+        description: '既存リリースがあっても強制再ビルドする'
+        type: boolean
+        required: false
+        default: false
+      ksun_ref:
+        description: 'KernelSU-Next (hestudio-community legacy) のコミットまたはブランチ'
+        required: false
+        default: '1e19a8dbf5ac59f731113f1a5673f36808bf532f'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: raphael-los24-auto-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check latest official LineageOS 24.0 (raphael)
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      build_date: ${{ steps.check.outputs.build_date }}
+      rom_filename: ${{ steps.check.outputs.rom_filename }}
+      boot_url: ${{ steps.check.outputs.boot_url }}
+      manifest_url: ${{ steps.check.outputs.manifest_url }}
+      kernel_rev: ${{ steps.check.outputs.kernel_rev }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Query LineageOS Downloads API
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUILD_DATE: ${{ github.event.inputs.build_date || '' }}
+          INPUT_FORCE: ${{ github.event.inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://download.lineageos.org/api/v2/devices/raphael/builds" -o builds.json
+
+          if [ -n "$INPUT_BUILD_DATE" ]; then
+            BUILD_JSON=$(jq -c --arg d "$INPUT_BUILD_DATE" '
+              [.[] | select(.version == "24.0") | select(.files[] | .filename | contains($d))][0]
+            ' builds.json)
+          else
+            BUILD_JSON=$(jq -c '[.[] | select(.version == "24.0")][0]' builds.json)
+          fi
+
+          if [ -z "$BUILD_JSON" ] || [ "$BUILD_JSON" = "null" ]; then
+            echo "No matching official LineageOS 24.0 build found for raphael." >&2
+            exit 1
+          fi
+
+          ROM_FILENAME=$(echo "$BUILD_JSON" | jq -r '.files[] | select(.filename | endswith(".zip")) | .filename')
+          BOOT_URL=$(echo "$BUILD_JSON" | jq -r '.files[] | select(.filename == "boot.img") | .url')
+          MANIFEST_URL=$(echo "$BUILD_JSON" | jq -r '.files[] | select(.filename == "build-manifest.xml") | .url')
+          BUILD_DATE=$(echo "$ROM_FILENAME" | sed -nE 's/.*-([0-9]{8})-.*/\1/p')
+
+          if [ -z "$BUILD_DATE" ] || [ -z "$BOOT_URL" ] || [ -z "$MANIFEST_URL" ]; then
+            echo "Failed to parse build metadata from LineageOS API." >&2
+            exit 1
+          fi
+
+          curl -fsSL "$MANIFEST_URL" -o build-manifest.xml
+          KERNEL_REV=$(python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("build-manifest.xml")
+          for proj in tree.getroot().findall("project"):
+              if proj.attrib.get("name") == "LineageOS/android_kernel_xiaomi_sm8150":
+                  print(proj.attrib["revision"])
+                  break
+          PY
+          )
+
+          if [ -z "$KERNEL_REV" ]; then
+            echo "Could not locate LineageOS/android_kernel_xiaomi_sm8150 revision in build-manifest.xml" >&2
+            exit 1
+          fi
+
+          RELEASE_TAG="los24-${BUILD_DATE}"
+          SHOULD_BUILD="true"
+          if [ "$INPUT_FORCE" != "true" ]; then
+            if gh release view "$RELEASE_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release ${RELEASE_TAG} already exists. Skipping build."
+              SHOULD_BUILD="false"
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "rom_filename=${ROM_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "boot_url=${BOOT_URL}" >> "$GITHUB_OUTPUT"
+          echo "manifest_url=${MANIFEST_URL}" >> "$GITHUB_OUTPUT"
+          echo "kernel_rev=${KERNEL_REV}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+          echo "=== Detected Official Build ==="
+          echo "ROM:        ${ROM_FILENAME}"
+          echo "Build Date: ${BUILD_DATE}"
+          echo "Kernel Rev: ${KERNEL_REV}"
+          echo "Tag:        ${RELEASE_TAG}"
+          echo "Will Build: ${SHOULD_BUILD}"
+
+  build:
+    name: Build boot.img (${{ needs.check.outputs.release_tag }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout automation repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zstd \
+            device-tree-compiler lld llvm clang kmod patch jq curl git python3
+
+      - name: Download official LineageOS boot.img
+        run: |
+          mkdir -p work
+          curl -fsSL --retry 3 --retry-delay 5 "${{ needs.check.outputs.boot_url }}" -o "work/stock-boot-lineage24-${{ needs.check.outputs.build_date }}-raphael.img"
+          ls -lh "work/stock-boot-lineage24-${{ needs.check.outputs.build_date }}-raphael.img"
+
+      - name: Checkout exact LineageOS sm8150 kernel commit
+        run: |
+          TARGET_REV="${{ needs.check.outputs.kernel_rev }}"
+          git clone --depth=50 -b lineage-24.0 https://github.com/LineageOS/android_kernel_xiaomi_sm8150.git work/kernel
+          if ! git -C work/kernel cat-file -e "${TARGET_REV}^{commit}" 2>/dev/null; then
+            echo "[+] Target commit ${TARGET_REV} not in shallow history; unshallowing..."
+            git -C work/kernel fetch --unshallow origin lineage-24.0
+          fi
+          git -C work/kernel checkout --detach "$TARGET_REV"
+          git -C work/kernel log -1 --oneline
+
+      - name: Apply KernelSU-Next (legacy) + SUSFS v2.3.0 patches
+        id: patch
+        run: |
+          KSUN_REF="${{ github.event.inputs.ksun_ref || '1e19a8dbf5ac59f731113f1a5673f36808bf532f' }}"
+          bash scripts/apply_patches.sh "$PWD/work/kernel" \
+            "https://github.com/hestudio-community/KernelSU-Next.git" \
+            "legacy" \
+            "$KSUN_REF"
+
+          KSU_COMMIT_COUNT="$(git -C work/kernel/KernelSU-Next rev-list --count HEAD)"
+          KSU_VERSION="$((30000 + KSU_COMMIT_COUNT + 289))"
+          KSU_TAG="$(git -C work/kernel/KernelSU-Next describe --abbrev=0 --tags 2>/dev/null || echo 'v3.4.0-legacy')"
+          KSU_SHORT="$(git -C work/kernel/KernelSU-Next rev-parse --short HEAD)"
+          SUSFS_VERSION="$(sed -nE 's/^#define SUSFS_VERSION "([^"]+)"/\1/p' work/kernel/include/linux/susfs.h)"
+
+          echo "ksu_version=${KSU_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ksu_tag=${KSU_TAG}" >> "$GITHUB_OUTPUT"
+          echo "ksu_short=${KSU_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "susfs_version=${SUSFS_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure and compile kernel (LLVM/Clang ThinLTO + CFI)
+        id: compile
+        run: |
+          MAKE_ARGS=(
+            -C work/kernel
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" \
+            vendor/sm8150-perf_defconfig \
+            vendor/xiaomi/sm8150-common.config \
+            vendor/xiaomi/raphael.config \
+            vendor/xiaomi/ksu_susfs.config
+
+          echo "=== Verifying merged .config ==="
+          for want in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_MANUAL_HOOK=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_SUS_PATH=y \
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+            CONFIG_KSU_SUSFS_SUS_MAP=y \
+            CONFIG_OVERLAY_FS=y \
+            CONFIG_QCA_CLD_WLAN=y \
+            CONFIG_MACH_XIAOMI_RAPHAEL=y \
+            CONFIG_LTO_CLANG=y \
+            CONFIG_CFI_CLANG=y; do
+            grep -q "^${want}$" work/kernel/out/.config || { echo "ERROR: missing ${want}" >&2; exit 1; }
+          done
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz
+
+          echo "=== Verifying KSU & SUSFS symbols ==="
+          BANNER="$(strings work/kernel/out/arch/arm64/boot/Image | grep -m1 'Linux version 4.14')"
+          echo "Banner: ${BANNER}"
+          echo "kernel_banner=${BANNER}" >> "$GITHUB_OUTPUT"
+
+          for sym in \
+            ksu_handle_execveat \
+            ksu_handle_faccessat \
+            ksu_handle_stat \
+            ksu_handle_setresuid \
+            ksu_handle_slow_avc_audit \
+            ksu_handle_sys_read \
+            ksu_handle_input_handle_event \
+            ksu_handle_sys_reboot \
+            susfs_init \
+            susfs_add_sus_path \
+            susfs_spoof_uname \
+            susfs_spoof_cmdline_or_bootconfig; do
+            grep -qE " ${sym}$" work/kernel/out/System.map || { echo "ERROR: missing symbol ${sym}" >&2; exit 1; }
+          done
+
+          KSU_SYMS="$(grep -ci 'ksu_' work/kernel/out/System.map)"
+          SUSFS_SYMS="$(grep -ci 'susfs_' work/kernel/out/System.map)"
+          echo "Verified symbols: KSU=${KSU_SYMS}, SUSFS=${SUSFS_SYMS}"
+          echo "ksu_syms=${KSU_SYMS}" >> "$GITHUB_OUTPUT"
+          echo "susfs_syms=${SUSFS_SYMS}" >> "$GITHUB_OUTPUT"
+          ls -lh work/kernel/out/arch/arm64/boot/Image.gz
+
+      - name: Repack official boot.img with patched kernel
+        id: repack
+        run: |
+          git clone --depth=1 https://github.com/LineageOS/android_system_tools_mkbootimg.git work/mkbootimg
+          SUSFS_NUM="$(echo '${{ steps.patch.outputs.susfs_version }}' | tr -d 'v.')"
+          BUILD_DATE="${{ needs.check.outputs.build_date }}"
+          KSU_VER="${{ steps.patch.outputs.ksu_version }}"
+
+          PATCHED_NAME="boot-raphael-lineage24-${BUILD_DATE}-ksun${KSU_VER}-susfs${SUSFS_NUM}.img"
+          STOCK_NAME="stock-boot-lineage24-${BUILD_DATE}-raphael.img"
+
+          mkdir -p work/release
+          python3 scripts/repack_boot.py \
+            --mkbootimg-dir "$PWD/work/mkbootimg" \
+            --stock-boot "$PWD/work/${STOCK_NAME}" \
+            --kernel-image "$PWD/work/kernel/out/arch/arm64/boot/Image.gz" \
+            --output "$PWD/work/release/${PATCHED_NAME}" \
+            --workdir "$PWD/work/repack_tmp"
+
+          cp -f "work/${STOCK_NAME}" "work/release/${STOCK_NAME}"
+          (cd work/release && sha256sum "$PATCHED_NAME" "$STOCK_NAME" > SHA256SUMS.txt)
+          cat work/release/SHA256SUMS.txt
+
+          echo "patched_name=${PATCHED_NAME}" >> "$GITHUB_OUTPUT"
+          echo "stock_name=${STOCK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check.outputs.release_tag }}"
+          BUILD_DATE="${{ needs.check.outputs.build_date }}"
+          PATCHED_NAME="${{ steps.repack.outputs.patched_name }}"
+          STOCK_NAME="${{ steps.repack.outputs.stock_name }}"
+          KSU_VER="${{ steps.patch.outputs.ksu_version }}"
+          KSU_TAG="${{ steps.patch.outputs.ksu_tag }}"
+          KSU_SHORT="${{ steps.patch.outputs.ksu_short }}"
+          SUSFS_VER="${{ steps.patch.outputs.susfs_version }}"
+          KERNEL_REV="${{ needs.check.outputs.kernel_rev }}"
+          ROM_FILE="${{ needs.check.outputs.rom_filename }}"
+
+          cat > work/release_notes.md <<EOF
+          ## Mi 9T Pro (raphael) — LineageOS 24.0 (${BUILD_DATE}) + KernelSU-Next + SUSFS ${SUSFS_VER}
+
+          公式 LineageOS 24.0（\`${ROM_FILE}\`）に自動追随してビルドしたパッチ済み \`boot.img\` です。
+
+          ### 構成
+          - **対象 ROM**: \`${ROM_FILE}\`
+          - **ベースカーネル**: \`LineageOS/android_kernel_xiaomi_sm8150\` (\`${KERNEL_REV}\`)
+          - **カーネルバナー**: \`${{ steps.compile.outputs.kernel_banner }}\`
+          - **KernelSU-Next**: \`${KSU_TAG}\` (\`KSU_VERSION=${KSU_VER}\`, commit \`${KSU_SHORT}\`, **Manual Hook**, ${{ steps.compile.outputs.ksu_syms }} symbols)
+          - **SUSFS**: \`${SUSFS_VER}\` (${{ steps.compile.outputs.susfs_syms }} symbols)
+          - **公式整合性**: \`ramdisk\` / \`dtb\` / \`header_version 2\` / \`cmdline\` は公式 \`boot.img\` と完全一致
+
+          ### 焼き込み手順
+          \`\`\`bash
+          # 1. まず一時起動テスト（推奨）
+          fastboot boot ${PATCHED_NAME}
+
+          # 2. 問題なければ本焼き
+          fastboot flash boot ${PATCHED_NAME}
+          fastboot reboot
+          \`\`\`
+
+          ### ロールバック手順
+          \`\`\`bash
+          fastboot flash boot ${STOCK_NAME}
+          fastboot reboot
+          \`\`\`
+
+          ### SHA-256
+          \`\`\`
+          $(cat work/release/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "work/release/${PATCHED_NAME}" \
+              "work/release/${STOCK_NAME}" \
+              "work/release/SHA256SUMS.txt" \
+              --clobber -R "${{ github.repository }}"
+            gh release edit "$TAG" \
+              --title "LineageOS 24.0 (${BUILD_DATE}) — KSUN ${KSU_VER} + SUSFS ${SUSFS_VER}" \
+              --notes-file work/release_notes.md \
+              -R "${{ github.repository }}"
+          else
+            gh release create "$TAG" \
+              "work/release/${PATCHED_NAME}" \
+              "work/release/${STOCK_NAME}" \
+              "work/release/SHA256SUMS.txt" \
+              --title "LineageOS 24.0 (${BUILD_DATE}) — KSUN ${KSU_VER} + SUSFS ${SUSFS_VER}" \
+              --notes-file work/release_notes.md \
+              --latest \
+              -R "${{ github.repository }}"
+          fi
+
+      - name: Notify via GitHub Issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Build failure: ${{ needs.check.outputs.release_tag }}"
+          BODY=$(cat <<EOF
+          公式 LineageOS 24.0 (\`${{ needs.check.outputs.rom_filename }}\` / kernel \`${{ needs.check.outputs.kernel_rev }}\`) の自動ビルドに失敗しました。
+
+          - Workflow Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          LineageOS 上流カーネルの変更によりパッチのコンフリクトが発生している可能性があります。ログを確認して \`patches/\` を調整してください。
+          EOF
+          )
+          EXISTING=$(gh issue list -R "${{ github.repository }}" --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" -R "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create -R "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+          fi
